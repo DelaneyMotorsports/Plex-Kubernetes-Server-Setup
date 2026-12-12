@@ -1,0 +1,6 @@
+# Render stack.json from your local-server.json before using this overlay.
+# The placeholder stack deliberately fails preflight until configured.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - stack.json

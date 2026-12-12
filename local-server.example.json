@@ -1,0 +1,22 @@
+{
+  "namespace": "media-local",
+  "node_name": "CHANGE-ME-NODE-NAME",
+  "media_mount": "/CHANGE-ME-HDD-MOUNT",
+  "media_uuid": "CHANGE-ME-HDD-UUID",
+  "data_root": "/CHANGE-ME-HDD-MOUNT/data",
+  "library_subdir": "media",
+  "ssd_mount": "/CHANGE-ME-SSD-MOUNT",
+  "ssd_uuid": "CHANGE-ME-SSD-UUID",
+  "appdata_root": "/CHANGE-ME-SSD-MOUNT/media-stack/config",
+  "cache_root": "/CHANGE-ME-SSD-MOUNT/media-stack/cache",
+  "lan_ip": "CHANGE-ME-SERVER-IP",
+  "lan_cidr": "192.168.1.0/24",
+  "uid": 1000,
+  "gid": 1000,
+  "timezone": "America/New_York",
+  "ssd_min_free_gib": 20,
+  "apps": ["jellyfin"],
+  "images": {
+    "jellyfin": "jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
+  }
+}

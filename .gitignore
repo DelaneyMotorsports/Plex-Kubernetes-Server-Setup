@@ -17,3 +17,6 @@ kubeconfig
 talosconfig
 controlplane.yaml
 worker.yaml
+# Existing-server configuration contains private local paths; manifests are opt-in GitOps.
+local-server.json
+__pycache__/

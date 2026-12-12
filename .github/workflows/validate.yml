@@ -9,6 +9,17 @@ on:
   pull_request:
 
 jobs:
+  local-server:
+    name: Existing-server safety checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: python3 -m unittest discover -s tests -v
+      - run: bash -n install.sh
+
   manifests:
     name: Kustomize build + kubeconform
     runs-on: ubuntu-latest
@@ -35,7 +46,12 @@ jobs:
       - name: Schema-check Argo CD manifests
         run: |
           set -euo pipefail
-          kubeconform -ignore-missing-schemas -summary argocd/root.yaml argocd/apps/
+          kubeconform -ignore-missing-schemas -summary argocd/root.yaml argocd/local-server.yaml argocd/apps/
+
+      - name: Render and validate all existing-server optional apps
+        run: |
+          python3 tests/render_fixture.py > /tmp/media-local-test.json
+          kubeconform -strict -summary /tmp/media-local-test.json
 
   ansible:
     name: Ansible syntax + lint
