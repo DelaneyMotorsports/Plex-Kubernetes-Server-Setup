@@ -1,3 +1,6 @@
+> These playbooks provision the legacy separate Pi/NAS topology. They may change the host.
+> For the existing Debian server and Jellyfin, start with ../README.md instead.
+
 # Ansible — the machine layer
 
 Provisions the Plex/K3s box(es) and bootstraps GitOps. After `site.yml` runs, Argo CD owns the

@@ -1,0 +1,20 @@
+# Optional, MANUAL-sync GitOps application for an already installed Argo CD.
+# First configure/render/commit k8s/overlays/debian-local/stack.json in your own repo.
+# Do not apply argocd/root.yaml: that is the legacy Pi/NAS stack.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: jellyfin-local
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/DelaneyMotorsports/Plex-Kubernetes-Server-Setup.git
+    targetRevision: main
+    path: k8s/overlays/debian-local
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: media-local
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
