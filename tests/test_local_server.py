@@ -19,10 +19,10 @@ def config():
     return {
         "namespace": "media-local", "node_name": "projectharpo",
         "media_mount": "/mnt/hdd", "media_uuid": "hdd-1234", "data_root": "/mnt/hdd/data",
-        "library_subdir": "media", "ssd_mount": "/mnt/ssd", "ssd_uuid": "ssd-5678",
+        "library_subdir": "media", "state_mount": "/mnt/ssd", "state_uuid": "ssd-5678",
         "appdata_root": "/mnt/ssd/media-stack/config", "cache_root": "/mnt/ssd/media-stack/cache",
         "lan_ip": "192.168.1.80", "lan_cidr": "192.168.1.0/24", "uid": 1000, "gid": 1000,
-        "timezone": "America/New_York", "ssd_min_free_gib": 20,
+        "timezone": "America/New_York", "state_min_free_gib": 20,
         "apps": ["jellyfin"], "images": {"jellyfin": "jellyfin/jellyfin:12.4"},
     }
 
@@ -32,6 +32,16 @@ def all_apps():
     c["apps"] = list(local.APPS)
     # Schema-test references only; these images are never pulled or deployed.
     c["images"] = {app: f"example.invalid/{app}:1.2.3" for app in c["apps"]}
+    return c
+
+
+def shared_config():
+    c = config()
+    c.update(media_mount="/srv/nomad-data", state_mount="/srv/nomad-data",
+             media_uuid="hdd-1234", state_uuid="hdd-1234",
+             data_root="/srv/nomad-data/media-stack/data",
+             appdata_root="/srv/nomad-data/media-stack/config",
+             cache_root="/srv/nomad-data/media-stack/cache")
     return c
 
 
@@ -47,6 +57,34 @@ class ConfigurationTests(unittest.TestCase):
         c = config()
         c["data_root"] = c["media_mount"]
         local.validate(c)
+
+    def test_projectharpo_shared_hdd_does_not_require_a_second_disk(self):
+        local.validate(shared_config())
+
+    def test_old_ssd_configs_remain_readable(self):
+        c = config()
+        c["ssd_mount"] = c.pop("state_mount")
+        c["ssd_uuid"] = c.pop("state_uuid")
+        c["ssd_min_free_gib"] = c.pop("state_min_free_gib")
+        normalized = local.validate(c)
+        self.assertEqual(normalized["state_mount"], "/mnt/ssd")
+        self.assertNotIn("ssd_mount", normalized)
+        c["state_mount"] = "/conflicting/path"
+        with self.assertRaisesRegex(local.Refusal, "Conflicting"):
+            local.validate(c)
+
+    def test_nomad_bind_mount_is_protected(self):
+        c = shared_config()
+        c.update(media_mount="/opt/project-nomad/storage/zim",
+                 data_root="/opt/project-nomad/storage/zim/media-stack/data")
+        with self.assertRaisesRegex(local.Refusal, "NOMAD"):
+            local.validate(c)
+
+    def test_shared_disk_cannot_expose_config_or_cache_as_media(self):
+        c = shared_config()
+        c["data_root"] = c["media_mount"]
+        with self.assertRaisesRegex(local.Refusal, "non-overlapping"):
+            local.validate(c)
 
     def test_paths_and_namespace_cannot_target_existing_services(self):
         for key, value in [("namespace", "media"), ("namespace", "kube-system"),
@@ -118,7 +156,7 @@ class ManifestTests(unittest.TestCase):
             guard = pod["initContainers"][0]
             self.assertTrue(all(m["readOnly"] for m in guard["volumeMounts"]))
             self.assertIn("MEDIA_UUID", guard["command"][-1])
-            self.assertIn("SSD_UUID", guard["command"][-1])
+            self.assertIn("STATE_UUID", guard["command"][-1])
             self.assertFalse(any("emptyDir" in v or "nfs" in v for v in pod["volumes"]))
 
     def test_tdarr_persists_database_logs_and_uses_ssd_cache(self):
@@ -142,6 +180,76 @@ class ManifestTests(unittest.TestCase):
 
 
 class DiskTests(unittest.TestCase):
+    def shared_mount(self, root):
+        c = shared_config()
+        c.update(media_mount=str(root), state_mount=str(root), data_root=str(root / "media-stack/data"),
+                 appdata_root=str(root / "media-stack/config"), cache_root=str(root / "media-stack/cache"))
+        return c
+
+    def fake_stat(self):
+        real_stat = os.stat
+        def stat(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if str(path) == "/":
+                fields = list(result)
+                fields[2] += 1000  # Model a boot filesystem separate from the test data filesystem.
+                return os.stat_result(fields)
+            return result
+        return stat
+
+    def test_prepare_shared_hdd_preserves_existing_nomad_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = self.shared_mount(root)
+            existing = root / "wikipedia.zim"
+            existing.write_text("existing NOMAD data")
+            before = existing.stat()
+            with patch.object(Path, "is_mount", return_value=True), \
+                 patch.object(local.os, "stat", side_effect=self.fake_stat()), \
+                 patch.object(local, "run", return_value="hdd-1234"), \
+                 patch.object(local.shutil, "disk_usage", return_value=SimpleNamespace(free=1000 * 1024**3)), \
+                 patch("builtins.print"):
+                local.validate(c)
+                local.prepare(c)
+                local.check_disks(c, prepared=True)
+            self.assertEqual(existing.read_text(), "existing NOMAD data")
+            self.assertEqual(existing.stat().st_mode, before.st_mode)
+            self.assertFalse((root / local.MARKER).exists())
+            self.assertTrue((Path(c["data_root"]) / local.MARKER).is_file())
+
+    def test_low_space_shared_hdd_blocks_before_any_directory_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = self.shared_mount(root)
+            with patch.object(Path, "is_mount", return_value=True), \
+                 patch.object(local.os, "stat", side_effect=self.fake_stat()), \
+                 patch.object(local, "run", return_value="hdd-1234"), \
+                 patch.object(local.shutil, "disk_usage", return_value=SimpleNamespace(free=30 * 1024**3)):
+                with self.assertRaisesRegex(local.Refusal, "media starting reserve"):
+                    local.prepare(c)
+            self.assertFalse((root / "media-stack").exists())
+
+    def test_nested_mount_on_a_different_filesystem_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = self.shared_mount(root)
+            nested = Path(c["data_root"])
+            nested.mkdir(parents=True)
+            ordinary_stat = self.fake_stat()
+            def stat(path, *args, **kwargs):
+                result = ordinary_stat(path, *args, **kwargs)
+                if str(path) == str(nested):
+                    fields = list(result)
+                    fields[2] += 2000
+                    return os.stat_result(fields)
+                return result
+            with patch.object(Path, "is_mount", return_value=True), \
+                 patch.object(local.os, "stat", side_effect=stat), \
+                 patch.object(local, "run", return_value="hdd-1234"), \
+                 patch.object(local.shutil, "disk_usage", return_value=SimpleNamespace(free=1000 * 1024**3)):
+                with self.assertRaisesRegex(local.Refusal, "nested filesystem"):
+                    local.check_disks(c)
+
     def test_missing_mount_refuses_before_any_command_or_directory_creation(self):
         with patch.object(Path, "is_mount", return_value=False), patch.object(local, "run") as run:
             with self.assertRaisesRegex(local.Refusal, "mounted data filesystem"):

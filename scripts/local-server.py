@@ -49,8 +49,17 @@ def below(child, parent):
 
 
 def validate(c):
+    # Accept configurations written before state storage was decoupled from SSDs.
+    if isinstance(c, dict):
+        c = dict(c)
+        for old, new in (("ssd_mount", "state_mount"), ("ssd_uuid", "state_uuid"),
+                         ("ssd_min_free_gib", "state_min_free_gib")):
+            if old in c:
+                if new in c and c[new] != c[old]:
+                    raise Refusal(f"Conflicting {old}/{new} settings.")
+                c[new] = c.pop(old)
     required = ["namespace", "node_name", "media_mount", "media_uuid", "data_root",
-                "library_subdir", "ssd_mount", "ssd_uuid", "appdata_root", "cache_root",
+                "library_subdir", "state_mount", "state_uuid", "appdata_root", "cache_root",
                 "lan_ip", "lan_cidr", "uid", "gid", "timezone", "apps", "images"]
     if not isinstance(c, dict) or any(k not in c for k in required):
         raise Refusal("Configuration is incomplete; start from local-server.example.json.")
@@ -62,22 +71,25 @@ def validate(c):
         raise Refusal("Use a dedicated namespace, e.g. media-local; existing namespaces are protected.")
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", c["node_name"]):
         raise Refusal("Invalid Kubernetes node name.")
-    for key in ("media_mount", "ssd_mount", "data_root", "appdata_root", "cache_root"):
+    for key in ("media_mount", "state_mount", "data_root", "appdata_root", "cache_root"):
         p = Path(c[key])
         if not p.is_absolute() or str(p) != c[key] or ".." in p.parts or p == Path("/"):
             raise Refusal(f"{key} must be a canonical absolute path, never the system root.")
         if p.resolve() != p:
             raise Refusal(f"{key}: use the real path rather than a symlink.")
+        protected = Path("/opt/project-nomad")
+        if p == protected or protected in p.parents or p in protected.parents:
+            raise Refusal("NOMAD's application and bind-mount paths are protected; use its data disk's primary mount.")
     if c["data_root"] != c["media_mount"] and not below(c["data_root"], c["media_mount"]):
         raise Refusal("data_root must be on the configured media_mount.")
-    if not all(below(c[k], c["ssd_mount"]) for k in ("appdata_root", "cache_root")):
-        raise Refusal("App data and caches must be below the SSD mount.")
-    if (c["appdata_root"] == c["cache_root"] or below(c["appdata_root"], c["cache_root"])
-            or below(c["cache_root"], c["appdata_root"])):
-        raise Refusal("App data and cache roots must be separate sibling trees.")
-    if c["media_uuid"] == c["ssd_uuid"] or c["media_mount"] == c["ssd_mount"]:
-        raise Refusal("Configure distinct HDD and SSD filesystems.")
-    for key in ("media_uuid", "ssd_uuid"):
+    if not all(below(c[k], c["state_mount"]) for k in ("appdata_root", "cache_root")):
+        raise Refusal("App data and caches must be below the configured state mount.")
+    roots = [c[key] for key in ("data_root", "appdata_root", "cache_root")]
+    for index, left in enumerate(roots):
+        for right in roots[index + 1:]:
+            if left == right or below(left, right) or below(right, left):
+                raise Refusal("Media, application data, and cache roots must be separate non-overlapping trees.")
+    for key in ("media_uuid", "state_uuid"):
         if not re.fullmatch(r"[A-Za-z0-9-]+", c[key]):
             raise Refusal(f"{key} must be the nonempty filesystem UUID reported by findmnt.")
     sub = Path(c["library_subdir"])
@@ -93,9 +105,10 @@ def validate(c):
     for key in ("uid", "gid"):
         if type(c[key]) is not int or c[key] < 1:
             raise Refusal("Use the existing non-root media user's numeric UID/GID.")
-    reserve = c.get("ssd_min_free_gib", 20)
-    if type(reserve) is not int or reserve < 1:
-        raise Refusal("ssd_min_free_gib must be a positive integer.")
+    for key, default in (("state_min_free_gib", 20), ("media_min_free_gib", 100)):
+        reserve = c.get(key, default)
+        if type(reserve) is not int or reserve < 1:
+            raise Refusal(f"{key} must be a positive integer.")
     if not isinstance(c["apps"], list) or not c["apps"] or len(set(c["apps"])) != len(c["apps"]):
         raise Refusal("Select a nonempty list of unique apps.")
     for app in c["apps"]:
@@ -117,8 +130,8 @@ def load(path):
 
 def marker_roots(c):
     return [(Path(c["data_root"]), c["media_uuid"]),
-            (Path(c["appdata_root"]), c["ssd_uuid"]),
-            (Path(c["cache_root"]), c["ssd_uuid"])]
+            (Path(c["appdata_root"]), c["state_uuid"]),
+            (Path(c["cache_root"]), c["state_uuid"])]
 
 
 def directories(c):
@@ -133,19 +146,28 @@ def directories(c):
 def check_disks(c, prepared=False):
     # A missing mount must NEVER fall through to an ordinary system-disk directory.
     system_device = os.stat("/").st_dev
-    for prefix in ("media", "ssd"):
+    devices = {}
+    for prefix in ("media", "state"):
         mount = Path(c[f"{prefix}_mount"])
         if not mount.is_mount() or mount.stat().st_dev == system_device:
             raise Refusal(f"{mount} must be a mounted data filesystem, separate from Debian's root.")
         uuid = run(["findmnt", "-rn", "--mountpoint", str(mount), "-o", "UUID"])
         if uuid != c[f"{prefix}_uuid"]:
             raise Refusal(f"Wrong filesystem at {mount}; UUID does not match configuration.")
-    if shutil.disk_usage(c["ssd_mount"]).free < c.get("ssd_min_free_gib", 20) * 1024**3:
-        raise Refusal("SSD free space is below the configured starting reserve.")
+        devices[prefix] = mount.stat().st_dev
+        reserve = c.get(f"{prefix}_min_free_gib", 100 if prefix == "media" else 20)
+        if shutil.disk_usage(mount).free < reserve * 1024**3:
+            raise Refusal(f"Free space at {mount} is below the {prefix} starting reserve ({reserve} GiB).")
     for path in directories(c):
         # Check existing ancestors too: never create app directories through symlinks.
         if path.resolve() != path or (path.exists() and not path.is_dir()):
             raise Refusal(f"Unsafe directory: {path}")
+        ancestor = path
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        prefix = "media" if path == Path(c["data_root"]) or below(path, c["data_root"]) else "state"
+        if ancestor.stat().st_dev != devices[prefix]:
+            raise Refusal(f"Unexpected nested filesystem under {path}; refusing to write to the wrong disk.")
         if prepared and not path.is_dir():
             raise Refusal(f"Missing directory: {path}. Review and run prepare first.")
     for root, identity in marker_roots(c):
@@ -230,9 +252,9 @@ def deployment(app, c):
                                          "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
     guard = {"name": "verify-disks", "image": "busybox:1.36.1", "command": ["sh", "-ec",
              f'test "$(cat /guard/data/{MARKER})" = "$MEDIA_UUID"; '
-             f'test "$(cat /guard/config/{MARKER})" = "$SSD_UUID"; '
-             f'test "$(cat /guard/cache/{MARKER})" = "$SSD_UUID"'],
-             "env": [{"name": "MEDIA_UUID", "value": c["media_uuid"]}, {"name": "SSD_UUID", "value": c["ssd_uuid"]}],
+             f'test "$(cat /guard/config/{MARKER})" = "$STATE_UUID"; '
+             f'test "$(cat /guard/cache/{MARKER})" = "$STATE_UUID"'],
+             "env": [{"name": "MEDIA_UUID", "value": c["media_uuid"]}, {"name": "STATE_UUID", "value": c["state_uuid"]}],
              "securityContext": {"runAsUser": c["uid"], "runAsGroup": c["gid"], "allowPrivilegeEscalation": False},
              "volumeMounts": [{"name": name, "mountPath": path, "readOnly": True} for name, path in
                               [("data", "/guard/data"), ("config-guard", "/guard/config"), ("cache-guard", "/guard/cache")]]}

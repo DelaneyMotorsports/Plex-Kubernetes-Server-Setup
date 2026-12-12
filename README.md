@@ -26,32 +26,44 @@ Pi/NAS topology. **Do not use it on this existing server.** Legacy documentation
 
 ## Storage layout
 
-| Existing device | Role | Container path |
+The inventory supplied for `projectharpo` shows:
+
+| Device | Filesystem and size reported | Existing mounts |
 |---|---|---|
-| 12 TB HDD | Existing media and completed downloads under one common parent | `/data` |
-| 4 TB SSD | Dedicated app configuration folders | `/config` (app-specific paths for Tdarr/ErsatzTV) |
-| 4 TB SSD | Dedicated per-app cache/transcode folders | `/cache` or `/temp` |
+| `sda1` | ext4, 10.9 TiB | `/srv/nomad-data` and `/opt/project-nomad/storage/zim` |
+| `sdb2` | ext4, 1.8 TiB | Debian system root `/` |
+| Separate 4 TB SSD | Not present in this inventory | Must not be assumed available |
 
-The boot/system filesystem is not a valid data mount for this profile. Permanent disks
-should already be mounted reliably by UUID. The scripts do not format, partition, mount,
-remount, pool disks, or edit `/etc/fstab`.
+The two `sda1` mount paths refer to the same partition, not two independent disks.
+`lsblk` does not establish the exact bind-mount source subtree, free space, or whether the
+system disk is an SSD. Check those before selecting paths. Nothing changes existing mounts.
 
-`data_root` is a common parent of your library and downloads, for example:
+Media, application state, and caches may share the HDD filesystem. Use three dedicated,
+non-overlapping directory trees, for example **after checking the real layout**:
 
 ```text
-HDD_MOUNT/data/media/movies
-HDD_MOUNT/data/media/tv
-HDD_MOUNT/data/downloads
-SSD_MOUNT/media-stack/config/jellyfin
-SSD_MOUNT/media-stack/cache/jellyfin
+/srv/nomad-data/media-stack/data/media/movies
+/srv/nomad-data/media-stack/data/media/tv
+/srv/nomad-data/media-stack/data/downloads
+/srv/nomad-data/media-stack/config/jellyfin
+/srv/nomad-data/media-stack/cache/jellyfin
 ```
 
-These are examples, not instructions to reorganize existing files. Set `data_root` and
-`library_subdir` to match your real layout; `data_root` may be the HDD mount itself if
-your media already sits directly on that filesystem. If the library and downloads are on
-different filesystems, resolve that separately before expecting hardlinks. Sonarr and
-Radarr receive one `/data` mount, rather than separate `/media` and `/downloads` mounts.
-Every downloader must report matching `/data/downloads/...` paths.
+`media_mount` and `state_mount` may both be `/srv/nomad-data`, with the same filesystem
+UUID. A separate state disk is optional. NOMAD's `/opt/project-nomad` tree and its bind-mount
+path are protected from this profile. It does not remount, format, partition, pool disks,
+edit `/etc/fstab`, or recursively change existing ownership.
+
+These examples do not move your existing collection. Set `data_root` and `library_subdir`
+to match the actual media tree, while keeping config/cache outside the tree passed to
+media apps. Never expose the whole shared NOMAD disk as `/data`. Sonarr and Radarr get
+one common `/data` mount for their library and downloads, preserving hardlink support
+when both are on one filesystem. Downloaders must report matching `/data/downloads/...` paths.
+
+The system filesystem is intentionally excluded from this profile. Supporting one shared
+data disk is different from putting uncontrolled transcode caches on Debian's root disk.
+Old draft configs using `ssd_mount`, `ssd_uuid`, and `ssd_min_free_gib` remain accepted as
+aliases for the new `state_*` keys; conflicting old/new values are refused.
 
 ## Configure and review
 
@@ -69,7 +81,7 @@ are rejected. Only Jellyfin is enabled in the example; the official image is pin
 
 For each media disk, enter its **existing mount point and filesystem UUID**, the server's
 LAN address/CIDR, and its exact Kubernetes node name. `appdata_root` and `cache_root`
-must be new dedicated sibling trees under the SSD, not another application's folders.
+must be new dedicated sibling trees under `state_mount`, not another application's folders.
 Jellyfin can read existing files only if the configured UID/GID already has access.
 No recursive `chown`, permission broadening, or automatic migration is performed.
 
@@ -83,7 +95,7 @@ After reviewing the paths:
 ./install.sh check --config local-server.json
 ```
 
-`prepare` verifies both mounted filesystem UUIDs and the starting SSD free-space reserve,
+`prepare` verifies the configured mounted filesystem UUIDs and both starting free-space reserves,
 then creates missing dedicated folders and `.media-stack-volume` marker files. If run as
 root, it assigns ownership only to folders/files it creates. Existing permissions stay
 unchanged. Existing media is never renamed, deleted, transcoded, or copied.
@@ -127,7 +139,7 @@ scale/remove only the specifically named app after preserving its configuration.
 
 Open `http://SERVER_IP:30096`, finish Jellyfin setup, and add libraries under
 `/data/YOUR_LIBRARY_SUBDIR`. Jellyfin uses the official container's non-root UID/GID,
-read-only library access, writable SSD configuration/cache, resource limits, and no host
+read-only library access, writable dedicated configuration/cache, resource limits, and no host
 network or GPU access. Direct playback comes first. See the
 [official container documentation](https://jellyfin.org/docs/general/installation/container/).
 
@@ -159,13 +171,15 @@ profile. The legacy apps remain available for deliberate adaptation later.
 For ErsatzTV, use `/data/YOUR_LIBRARY_SUBDIR` as the media source and connect its generated
 M3U/XMLTV URLs to Jellyfin Live TV. Verify actual channel playback before adding schedules.
 
-Tdarr's server state, configuration, logs, and working cache are all persisted on the SSD.
+Tdarr's server state, configuration, logs, and working cache use the configured state filesystem.
 `internalNode=false` intentionally prevents automatic processing. Test copies using one
 explicitly configured node before granting it a real-library workload. No NVIDIA drivers,
 GPU runtime, or device plugin is installed. Verify the actual GPU and existing driver
-before selecting hardware acceleration. SSD host directories do not enforce per-app quotas;
-the free-space reserve is a preflight check, not a runtime limit. Monitor usage and use
-filesystem quotas if a hard cache limit is required.
+before selecting hardware acceleration. Ordinary host directories do not enforce per-app quotas.
+The default media reserve is 100 GiB and state reserve is 20 GiB; on one shared disk the
+larger reserve applies. These are preflight checks, not runtime limits or a guaranteed
+NOMAD allocation. Check actual free space, monitor usage, and configure filesystem quotas
+before running large transcoding/download batches on a disk shared with NOMAD.
 
 ## Backups and restore
 
